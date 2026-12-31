@@ -21,11 +21,16 @@ if [[ ! -f "${BIN_PATH}" ]]; then
 fi
 
 echo "[2/4] Assembling ${APP_BUNDLE}..."
+if [[ ! -f "${ROOT_DIR}/Resources/AppIcon.icns" ]]; then
+    echo "Generating AppIcon.icns..."
+    swift "${ROOT_DIR}/scripts/generate-icon.swift"
+fi
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 cp "${ROOT_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
+cp "${ROOT_DIR}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then

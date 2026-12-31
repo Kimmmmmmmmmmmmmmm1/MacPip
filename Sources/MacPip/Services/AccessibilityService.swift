@@ -26,16 +26,23 @@ final class AccessibilityService {
     }
 
     func focusedWindow() -> WindowItem? {
-        guard isTrusted() else { return nil }
+        guard isTrusted(),
+              let frontApp = NSWorkspace.shared.frontmostApplication else {
+            return nil
+        }
+        return standardWindow(for: frontApp)
+    }
 
-        guard let frontApp = NSWorkspace.shared.frontmostApplication,
-              frontApp.activationPolicy == .regular,
-              !frontApp.isTerminated,
-              frontApp.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+    func standardWindow(for app: NSRunningApplication) -> WindowItem? {
+        guard isTrusted(),
+              app.activationPolicy == .regular,
+              !app.isTerminated,
+              !app.isHidden,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             return nil
         }
 
-        let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
         applyTimeout(appElement)
 
         let candidateWindow: AXUIElement? =
@@ -66,15 +73,16 @@ final class AccessibilityService {
             return nil
         }
 
-        let appName = frontApp.localizedName ?? "Unknown App"
+        let appName = app.localizedName ?? "Unknown App"
         let title = copyString(window, attribute: kAXTitleAttribute) ?? ""
-        let id = "\(frontApp.processIdentifier)-\(CFHash(window))"
+        let id = "\(app.processIdentifier)-\(CFHash(window))"
 
         return WindowItem(
             id: id,
-            pid: frontApp.processIdentifier,
+            pid: app.processIdentifier,
+            bundleID: app.bundleIdentifier,
             appName: appName,
-            appIcon: frontApp.icon,
+            appIcon: app.icon,
             title: title,
             axWindow: window,
             frame: frame

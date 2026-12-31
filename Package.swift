@@ -16,8 +16,14 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("ApplicationServices")
+                .linkedFramework("ApplicationServices"),
+                .linkedFramework("ServiceManagement")
             ]
+        ),
+        .testTarget(
+            name: "MacPipTests",
+            dependencies: ["MacPip"],
+            path: "Tests/MacPipTests"
         )
     ]
 )

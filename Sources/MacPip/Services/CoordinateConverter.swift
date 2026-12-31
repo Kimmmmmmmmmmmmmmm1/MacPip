@@ -69,22 +69,31 @@ enum CoordinateConverter {
     /// - 1 monitor: `[.left, .right]`
     /// - 2 monitors: left monitor `[.left]`, right monitor `[.right]`
     /// - 3+ monitors: leftmost `[.left]`, rightmost `[.right]`, middle monitors `[]`
-    static func allowedSides(for screen: NSScreen, in screens: [NSScreen] = NSScreen.screens) -> Set<SideEdge> {
+    static func allowedSides(for frame: CGRect, in allFrames: [CGRect]) -> Set<SideEdge> {
         var allowed: Set<SideEdge> = [.left, .right]
 
-        for other in screens where other.frame != screen.frame {
-            let overlapsVertically = other.frame.maxY > screen.frame.minY + 1
-                && other.frame.minY < screen.frame.maxY - 1
+        for other in allFrames where other != frame {
+            let overlapsVertically = other.maxY > frame.minY + 1
+                && other.minY < frame.maxY - 1
             guard overlapsVertically else { continue }
 
-            if other.frame.midX < screen.frame.minX {
+            if other.midX < frame.minX {
                 allowed.remove(.left)
             }
-            if other.frame.midX > screen.frame.maxX {
+            if other.midX > frame.maxX {
                 allowed.remove(.right)
             }
         }
 
         return allowed
+    }
+
+    static func allowedSides(for screen: NSScreen, in screens: [NSScreen] = NSScreen.screens) -> Set<SideEdge> {
+        allowedSides(for: screen.frame, in: screens.map(\.frame))
+    }
+
+    /// Finds an outer screen that exposes `side`, falling back to the primary screen.
+    static func screen(forOuterSide side: SideEdge, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
+        screens.first { allowedSides(for: $0, in: screens).contains(side) } ?? screens.first
     }
 }

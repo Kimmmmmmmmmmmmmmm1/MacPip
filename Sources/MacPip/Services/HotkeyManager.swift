@@ -6,15 +6,27 @@ import Foundation
 final class HotkeyManager {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
-    private var isCmdShiftArmed = false
+    private var isDropChordArmed = false
 
-    /// Called asynchronously on the main queue after a clean Cmd+Shift chord release.
+    var dropShortcut: ShortcutBinding = .defaultDropShortcut {
+        didSet {
+            isDropChordArmed = false
+        }
+    }
+
+    var stackModifier: StackModifierPreset = .command
+    var isRecordingShortcut = false
+
+    /// Fast in-memory check (no AX IPC) for whether the current frontmost app is excluded.
+    var shouldIgnoreFrontmostApp: (() -> Bool)?
+
+    /// Called asynchronously on the main queue after the configured drop shortcut triggers.
     var onHideFocusedWindow: (() -> Void)?
 
-    /// Fast in-memory check (no AX IPC) for whether Cmd+Arrow should be swallowed.
+    /// Fast in-memory check (no AX IPC) for whether stack cycling shortcut should be swallowed.
     var shouldSwallowCycleStack: (() -> Bool)?
 
-    /// Called asynchronously on the main queue when Cmd+Arrow cycles the active stack.
+    /// Called asynchronously on the main queue when cycling the active stack.
     var onCycleStack: ((StackDirection) -> Void)?
 
     /// Fast in-memory check (no AX IPC) for whether Escape should be swallowed.
@@ -35,7 +47,7 @@ final class HotkeyManager {
             | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
 
-        let callback: CGEventTapCallBack = { proxy, type, event, refcon in
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else {
                 return Unmanaged.passUnretained(event)
             }
@@ -91,7 +103,7 @@ final class HotkeyManager {
     }
 
     func stop() {
-        isCmdShiftArmed = false
+        isDropChordArmed = false
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
@@ -109,14 +121,25 @@ final class HotkeyManager {
     }
 
     private func handleFlagsChanged(flagsRaw: UInt64) {
-        let relevantFlags: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
-        let flags = CGEventFlags(rawValue: flagsRaw).intersection(relevantFlags)
+        guard !isRecordingShortcut, dropShortcut.isModifierOnly else {
+            isDropChordArmed = false
+            return
+        }
 
-        if flags == [.maskCommand, .maskShift] {
-            isCmdShiftArmed = true
-        } else if isCmdShiftArmed {
-            isCmdShiftArmed = false
-            if !flags.contains(.maskControl) && !flags.contains(.maskAlternate) {
+        let targetFlags = dropShortcut.cgModifiers
+        guard !targetFlags.isEmpty else {
+            isDropChordArmed = false
+            return
+        }
+
+        let flags = CGEventFlags(rawValue: flagsRaw).intersection(ShortcutBinding.relevantModifierFlags)
+
+        if flags == targetFlags {
+            isDropChordArmed = true
+        } else if isDropChordArmed {
+            isDropChordArmed = false
+            let releasedCleanly = flags.isStrictSubset(of: targetFlags)
+            if releasedCleanly && shouldIgnoreFrontmostApp?() != true {
                 DispatchQueue.main.async { [weak self] in
                     self?.onHideFocusedWindow?()
                 }
@@ -125,10 +148,13 @@ final class HotkeyManager {
     }
 
     private func handleKeyDown(keyCode: Int64, flagsRaw: UInt64) -> Bool {
-        isCmdShiftArmed = false
+        isDropChordArmed = false
 
-        let relevantFlags: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
-        let flags = CGEventFlags(rawValue: flagsRaw).intersection(relevantFlags)
+        guard !isRecordingShortcut else {
+            return false
+        }
+
+        let flags = CGEventFlags(rawValue: flagsRaw).intersection(ShortcutBinding.relevantModifierFlags)
 
         if keyCode == 53 && flags.isEmpty { // Escape
             guard shouldSwallowCancelDropMode?() == true else {
@@ -140,7 +166,20 @@ final class HotkeyManager {
             return true
         }
 
-        guard flags == .maskCommand else {
+        if !dropShortcut.isModifierOnly,
+           let targetKeyCode = dropShortcut.keyCode,
+           keyCode == targetKeyCode,
+           flags == dropShortcut.cgModifiers {
+            guard shouldIgnoreFrontmostApp?() != true else {
+                return false
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onHideFocusedWindow?()
+            }
+            return true
+        }
+
+        guard flags == stackModifier.cgFlags else {
             return false
         }
 

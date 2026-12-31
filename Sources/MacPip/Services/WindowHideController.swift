@@ -2,6 +2,30 @@ import AppKit
 import ApplicationServices
 import Observation
 
+enum WindowTweenCurve: Sendable {
+    case springOut
+    case easeIn
+}
+
+enum WindowTween {
+    static func evaluate(_ curve: WindowTweenCurve, progress: Double) -> Double {
+        let t = min(max(progress, 0.0), 1.0)
+        if t <= 0.0 { return 0.0 }
+        if t >= 1.0 { return 1.0 }
+
+        switch curve {
+        case .springOut:
+            let damping = 8.0
+            let freq = 6.2
+            let raw = 1.0 - exp(-damping * t) * cos(freq * t)
+            let end = 1.0 - exp(-damping) * cos(freq)
+            return raw / end
+        case .easeIn:
+            return pow(t, 2.4)
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class WindowHideController {
@@ -11,6 +35,10 @@ final class WindowHideController {
         let end: CGPoint
         let startTime: CFTimeInterval
         let duration: TimeInterval
+        let curve: WindowTweenCurve
+        let stopOnClamp: Bool
+        var lastClampedX: CGFloat?
+        var frameCount: Int = 0
         let completion: (() -> Void)?
     }
 
@@ -40,11 +68,35 @@ final class WindowHideController {
         slots.values.reduce(0) { $0 + $1.windows.count }
     }
 
+    let settings = AppSettings()
+    let licenseManager = LicenseManager()
+
+    var isPro: Bool {
+        licenseManager.isPro
+    }
+
+    var effectiveDropShortcut: ShortcutBinding {
+        isPro ? settings.dropShortcut : .defaultDropShortcut
+    }
+
+    var effectiveStackModifier: StackModifierPreset {
+        isPro ? settings.stackModifier : .command
+    }
+
+    var effectiveMiniIconStyle: MiniIconStyle {
+        isPro ? settings.miniIconStyle : .iconOnly
+    }
+
+    var effectiveStackBadgeStyle: StackBadgeStyle {
+        isPro ? settings.stackBadgeStyle : .accent
+    }
+
     private let accessibilityService = AccessibilityService()
     private let edgeMonitor = EdgeMonitor()
     private let hotkeyManager = HotkeyManager()
     private let overlayManager = FloatingSlotOverlayManager()
     private let dropOverlayManager = DropZoneOverlayManager()
+    private let stackHUD = StackHUDManager()
 
     private var dropSession: DropSession?
     private var lastDropPositionUpdateTime: CFTimeInterval = 0
@@ -53,26 +105,88 @@ final class WindowHideController {
     private var activeAnimations: [String: WindowAnimation] = [:]
     private var animationTimer: Timer?
     private var mouseLeaveTimer: Timer?
+    private var statusMessageTask: Task<Void, Never>?
     private var previousFrontmostApp: NSRunningApplication?
     private var trustPollTimer: Timer?
     private var workspaceObserver: NSObjectProtocol?
     private var activateObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
 
-    private let revealMargin: CGFloat = 12.0
-    private let revealDuration: TimeInterval = 0.26
-    private let hideDuration: TimeInterval = 0.24
-    private let animationFrameInterval: TimeInterval = 1.0 / 60.0
+    private var animationFrameInterval: TimeInterval {
+        let maxFPS = NSScreen.screens.map(\.maximumFramesPerSecond).max() ?? 60
+        let clampedFPS = min(max(maxFPS, 60), 120)
+        return 1.0 / Double(clampedFPS)
+    }
     private let dropMoveMinInterval: CFTimeInterval = 0.016
     private let shownFrameCacheDuration: CFTimeInterval = 0.25
 
     init() {
+        settings.onChange = { [weak self] in
+            self?.applySettings()
+        }
+        licenseManager.onChange = { [weak self] in
+            self?.applySettings()
+        }
+        edgeMonitor.dwellDuration = settings.hoverDelay
         configureEdgeMonitor()
         configureHotkeyManager()
         configureOverlayManager()
         configureObservers()
+        applySettings()
         refreshTrustState()
+    }
+
+    private func applySettings() {
+        edgeMonitor.dwellDuration = settings.hoverDelay
+        hotkeyManager.dropShortcut = effectiveDropShortcut
+        hotkeyManager.stackModifier = effectiveStackModifier
+        if settings.isPaused && isDropModeActive {
+            cancelDropSession()
+        }
+        updateHotkeyAndMonitorActivity()
+        syncOverlays()
+    }
+
+    func setShortcutRecording(_ recording: Bool) {
+        hotkeyManager.isRecordingShortcut = recording
+    }
+
+    func runningRegularApps() -> [ExcludedApp] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .compactMap { app -> ExcludedApp? in
+                guard app.activationPolicy == .regular,
+                      !app.isTerminated,
+                      app.processIdentifier != ownPID,
+                      let bundleID = app.bundleIdentifier,
+                      !settings.isExcluded(bundleID: bundleID),
+                      seen.insert(bundleID).inserted else {
+                    return nil
+                }
+                return ExcludedApp(bundleID: bundleID, appName: app.localizedName ?? bundleID)
+            }
+            .sorted { $0.appName.localizedStandardCompare($1.appName) == .orderedAscending }
+    }
+
+    func runningAppsAvailableForSlotRules() -> [ExcludedApp] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications
+            .compactMap { app -> ExcludedApp? in
+                guard app.activationPolicy == .regular,
+                      !app.isTerminated,
+                      app.processIdentifier != ownPID,
+                      let bundleID = app.bundleIdentifier,
+                      settings.slotRule(for: bundleID) == nil,
+                      seen.insert(bundleID).inserted else {
+                    return nil
+                }
+                return ExcludedApp(bundleID: bundleID, appName: app.localizedName ?? bundleID)
+            }
+            .sorted { $0.appName.localizedStandardCompare($1.appName) == .orderedAscending }
     }
 
     func start() {
@@ -85,19 +199,14 @@ final class WindowHideController {
     func refreshTrustState() {
         let granted = accessibilityService.isTrusted(prompt: false)
         isAccessibilityGranted = granted
+        settings.refreshLaunchAtLoginStatus()
 
         if granted {
             stopTrustPolling()
-            if !hotkeyManager.isRunning {
-                let started = hotkeyManager.start()
-                if !started {
-                    statusMessage = "전역 단축키 감지를 시작하지 못했습니다. 손쉬운 사용 권한을 다시 확인해 주세요."
-                }
-            }
+            updateHotkeyAndMonitorActivity()
             pruneAllInvalidWindows()
             syncOverlays()
-            updateEdgeMonitorActivity()
-            if statusMessage?.contains("손쉬운 사용") == true && hotkeyManager.isRunning {
+            if statusMessage?.contains("손쉬운 사용") == true && (hotkeyManager.isRunning || settings.isPaused) {
                 statusMessage = nil
             }
         } else {
@@ -105,14 +214,29 @@ final class WindowHideController {
             hotkeyManager.stop()
             overlayManager.hideAll()
             dropOverlayManager.hide()
+            stackHUD.hideImmediately()
             dropSession = nil
             isShownWindowPinnedOpen = false
             startTrustPolling()
         }
     }
 
+    private func updateHotkeyAndMonitorActivity() {
+        if isAccessibilityGranted && !settings.isPaused {
+            if !hotkeyManager.isRunning {
+                let started = hotkeyManager.start()
+                if !started {
+                    statusMessage = "전역 단축키 감지를 시작하지 못했습니다. 손쉬운 사용 권한을 다시 확인해 주세요."
+                }
+            }
+        } else if hotkeyManager.isRunning {
+            hotkeyManager.stop()
+        }
+        updateEdgeMonitorActivity()
+    }
+
     private func updateEdgeMonitorActivity() {
-        let shouldRun = isAccessibilityGranted && (totalHiddenCount > 0 || isDropModeActive)
+        let shouldRun = isAccessibilityGranted && !settings.isPaused && (totalHiddenCount > 0 || isDropModeActive)
         if shouldRun {
             if !edgeMonitor.isRunning {
                 edgeMonitor.start()
@@ -144,13 +268,65 @@ final class WindowHideController {
             return true
         }
 
+        // Unhide the hidden window when pressing drop shortcut while pointing at its mini icon.
+        let cursorAppKit = NSEvent.mouseLocation
+        if let hoveredSlot = overlayManager.slot(atAppKitPoint: cursorAppKit),
+           let active = slots[hoveredSlot]?.activeWindow {
+            restoreWindow(id: active.id, in: hoveredSlot)
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+            showTransientStatus("\(active.item.appName) 숨기기 해제됨")
+            return true
+        }
+
+        // Unhide the revealed hidden window when pressing drop shortcut while pointing at it.
+        let cursorCG = CoordinateConverter.appKitToCG(cursorAppKit)
+        if let slot = shownSlot,
+           let active = slots[slot]?.activeWindow,
+           (cachedShownWindowFrame ?? accessibilityService.frame(of: active.item.axWindow))?.contains(cursorCG) == true {
+            restoreWindow(id: active.id, in: slot)
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+            showTransientStatus("\(active.item.appName) 숨기기 해제됨")
+            return true
+        }
+
+        if isPro,
+           settings.isExcluded(bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+            return false
+        }
+
         guard let focused = accessibilityService.focusedWindow() else {
             return false
+        }
+
+        // Unhide if the focused window is already tracked in a hidden slot.
+        if let existing = findTrackedWindow(matching: focused.axWindow) {
+            restoreWindow(id: existing.window.id, in: existing.slot)
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+            showTransientStatus("\(existing.window.item.appName) 숨기기 해제됨")
+            return true
         }
 
         guard let screen = CoordinateConverter.screen(containingCGRect: focused.frame)
             ?? NSScreen.screens.first else {
             return false
+        }
+
+        if isPro,
+           settings.autoStashRuleAppsOnShortcut,
+           let rule = settings.slotRule(for: focused.bundleID) {
+            let existingLocation = findTrackedWindow(matching: focused.axWindow)
+            cancelAnimation(id: existingLocation?.window.id ?? focused.id)
+            cancelMouseLeaveTimer()
+            isShownWindowPinnedOpen = false
+            let targetScreen = CoordinateConverter.screen(forOuterSide: rule.slot.side) ?? screen
+            stashWindow(
+                focused,
+                into: rule.slot,
+                on: targetScreen,
+                statusText: "\(focused.appName) → \(rule.slot.displayName) 자동 수납"
+            )
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+            return true
         }
 
         let existingLocation = findTrackedWindow(matching: focused.axWindow)
@@ -167,7 +343,6 @@ final class WindowHideController {
         accessibilityService.setSize(targetSize, of: focused.axWindow)
 
         let actualSize = accessibilityService.size(of: focused.axWindow) ?? targetSize
-        let cursorCG = CoordinateConverter.appKitToCG(NSEvent.mouseLocation)
         let centeredOrigin = CGPoint(
             x: cursorCG.x - (actualSize.width / 2.0),
             y: cursorCG.y - (actualSize.height / 2.0)
@@ -185,18 +360,30 @@ final class WindowHideController {
         )
         lastDropPositionUpdateTime = CACurrentMediaTime()
 
-        dropOverlayManager.show(slots: slots, draggingAppName: focused.appName, activeScreen: screen)
+        dropOverlayManager.show(
+            slots: slots,
+            draggingAppName: focused.appName,
+            draggingAppIcon: focused.appIcon,
+            activeScreen: screen
+        )
         let hovered = dropOverlayManager.updateHover(atCGPoint: cursorCG)
         dropSession?.hoveredTarget = hovered
         updateEdgeMonitorActivity()
-        statusMessage = "\(focused.appName) · 좌/우 6구역 중 하나에 놓으세요 (ESC 취소)"
+        HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+        statusMessage = "\(focused.appName) · 좌/우 외곽 구역에 놓으세요 (ESC 취소)"
         return true
     }
 
     private func handleDropPointerMove(at cgPoint: CGPoint) {
         guard var session = dropSession else { return }
-        session.hoveredTarget = dropOverlayManager.updateHover(atCGPoint: cgPoint)
+        let previousSlot = session.hoveredTarget?.slot
+        let newTarget = dropOverlayManager.updateHover(atCGPoint: cgPoint)
+        session.hoveredTarget = newTarget
         dropSession = session
+
+        if newTarget?.slot != nil && newTarget?.slot != previousSlot {
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+        }
 
         if !session.startedWithMouseDown {
             let now = CACurrentMediaTime()
@@ -235,6 +422,7 @@ final class WindowHideController {
             animateHide(stacked: previousActive, in: targetSlot) { [weak self] in
                 guard let self else { return }
                 if self.shownSlot != targetSlot || self.slots[targetSlot]?.activeWindow?.id != previousActive.id {
+                    self.recordHiddenOrigin(for: previousActive, in: targetSlot)
                     self.concealWindow(previousActive)
                 }
             }
@@ -258,16 +446,21 @@ final class WindowHideController {
         )
 
         let count = slots[targetSlot]?.windows.count ?? 1
-        statusMessage = count > 1
-            ? "\(session.window.appName) → \(targetSlot.displayName) 스택 (\(count)개)"
-            : "\(session.window.appName) → \(targetSlot.displayName)에 숨김"
+        HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+        showTransientStatus(
+            count > 1
+                ? "\(session.window.appName) → \(targetSlot.displayName) 스택 (\(count)개)"
+                : "\(session.window.appName) → \(targetSlot.displayName)에 숨김"
+        )
 
         animateWindow(
             id: stacked.id,
             window: session.window.axWindow,
             from: currentFrame.origin,
             to: endOrigin,
-            duration: hideDuration
+            duration: settings.animationSpeed.hideDuration,
+            curve: .easeIn,
+            stopOnClamp: true
         ) { [weak self] in
             guard let self else { return }
             let stillHidden = self.shownSlot != targetSlot
@@ -280,8 +473,136 @@ final class WindowHideController {
                         y: targetSlot.targetY(for: session.originalFrame.height, in: visibleCG)
                     )
                     self.accessibilityService.setPosition(finalOrigin, of: session.window.axWindow)
+                    self.recordHiddenOrigin(for: stacked, in: targetSlot)
                     self.concealWindow(stacked)
                 }
+            }
+            self.syncOverlays()
+        }
+    }
+
+    @discardableResult
+    func autoStashAllRuleApps() -> Int {
+        guard isAccessibilityGranted,
+              isPro,
+              !settings.isPaused,
+              !settings.appSlotRules.isEmpty else {
+            return 0
+        }
+
+        if isDropModeActive {
+            cancelDropSession()
+        }
+
+        var stashedCount = 0
+        for rule in settings.appSlotRules {
+            let matchingApps = NSWorkspace.shared.runningApplications.filter {
+                $0.bundleIdentifier == rule.bundleID && !$0.isTerminated && !$0.isHidden
+            }
+            for app in matchingApps {
+                guard let window = accessibilityService.standardWindow(for: app) else {
+                    continue
+                }
+                if let existing = findTrackedWindow(matching: window.axWindow), existing.slot == rule.slot {
+                    continue
+                }
+                guard let targetScreen = CoordinateConverter.screen(forOuterSide: rule.slot.side)
+                    ?? CoordinateConverter.screen(containingCGRect: window.frame)
+                    ?? NSScreen.screens.first else {
+                    continue
+                }
+                stashWindow(window, into: rule.slot, on: targetScreen)
+                stashedCount += 1
+            }
+        }
+
+        if stashedCount > 0 {
+            HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+            showTransientStatus("규칙에 따라 \(stashedCount)개 창을 자동 수납했습니다.")
+        } else {
+            showTransientStatus("자동 수납할 열린 창이 없습니다.")
+        }
+        return stashedCount
+    }
+
+    func toggleAppSlotRule(for window: StackedWindow, in slot: HideSlot) {
+        guard isPro, let bundleID = window.item.bundleID else { return }
+        if settings.slotRule(for: bundleID)?.slot == slot {
+            settings.removeSlotRule(bundleID: bundleID)
+            showTransientStatus("\(window.item.appName) 슬롯 규칙 해제됨")
+        } else {
+            settings.setSlotRule(bundleID: bundleID, appName: window.item.appName, slot: slot)
+            showTransientStatus("\(window.item.appName) → \(slot.displayName) 규칙 저장됨")
+        }
+    }
+
+    private func stashWindow(
+        _ window: WindowItem,
+        into targetSlot: HideSlot,
+        on targetScreen: NSScreen,
+        statusText: String? = nil
+    ) {
+        let existing = findTrackedWindow(matching: window.axWindow)
+        let originalFrame = existing?.window.originalFrame ?? window.frame
+        if let existing {
+            removeTrackedWindow(id: existing.window.id, from: existing.slot)
+        }
+
+        if shownSlot == targetSlot, let previousActive = slots[targetSlot]?.activeWindow {
+            shownSlot = nil
+            isShownWindowPinnedOpen = false
+            animateHide(stacked: previousActive, in: targetSlot) { [weak self] in
+                guard let self else { return }
+                if self.shownSlot != targetSlot || self.slots[targetSlot]?.activeWindow?.id != previousActive.id {
+                    self.recordHiddenOrigin(for: previousActive, in: targetSlot)
+                    self.concealWindow(previousActive)
+                }
+            }
+        }
+
+        let stacked = StackedWindow(
+            item: window,
+            originalFrame: originalFrame,
+            screenFrameAppKit: targetScreen.frame,
+            visibleFrameAppKit: targetScreen.visibleFrame
+        )
+        appendWindow(stacked, to: targetSlot)
+        updateEdgeMonitorActivity()
+
+        let screenCG = CoordinateConverter.appKitToCG(targetScreen.frame)
+        let visibleCG = CoordinateConverter.appKitToCG(targetScreen.visibleFrame)
+        let currentFrame = accessibilityService.frame(of: window.axWindow) ?? originalFrame
+        let endOrigin = CGPoint(
+            x: targetSlot.hiddenX(for: currentFrame.width, in: screenCG),
+            y: targetSlot.targetY(for: currentFrame.height, in: visibleCG)
+        )
+
+        if let statusText {
+            showTransientStatus(statusText)
+        } else {
+            let count = slots[targetSlot]?.windows.count ?? 1
+            showTransientStatus(
+                count > 1
+                    ? "\(window.appName) → \(targetSlot.displayName) 스택 (\(count)개)"
+                    : "\(window.appName) → \(targetSlot.displayName)에 숨김"
+            )
+        }
+
+        animateWindow(
+            id: stacked.id,
+            window: window.axWindow,
+            from: currentFrame.origin,
+            to: endOrigin,
+            duration: settings.animationSpeed.hideDuration,
+            curve: .easeIn,
+            stopOnClamp: true
+        ) { [weak self] in
+            guard let self else { return }
+            let stillHidden = self.shownSlot != targetSlot
+                || self.slots[targetSlot]?.activeWindow?.id != stacked.id
+            if stillHidden, self.accessibilityService.isValid(window: window.axWindow, pid: window.pid) {
+                self.recordHiddenOrigin(for: stacked, in: targetSlot)
+                self.concealWindow(stacked)
             }
             self.syncOverlays()
         }
@@ -306,7 +627,7 @@ final class WindowHideController {
         if let existingSlot = session.existingSlot, shownSlot == existingSlot {
             let visibleCG = CoordinateConverter.appKitToCG(session.screen.visibleFrame)
             targetOrigin = CGPoint(
-                x: existingSlot.revealedX(for: session.originalFrame.width, in: visibleCG, margin: revealMargin),
+                x: existingSlot.revealedX(for: session.originalFrame.width, in: visibleCG, margin: CGFloat(settings.revealMargin)),
                 y: existingSlot.targetY(for: session.originalFrame.height, in: visibleCG)
             )
         } else {
@@ -318,7 +639,7 @@ final class WindowHideController {
             window: session.window.axWindow,
             from: startOrigin,
             to: targetOrigin,
-            duration: revealDuration
+            duration: settings.animationSpeed.revealDuration
         ) { [weak self] in
             self?.syncOverlays()
         }
@@ -332,7 +653,7 @@ final class WindowHideController {
         }
     }
 
-    func revealSlot(_ slot: HideSlot) {
+    func revealSlot(_ slot: HideSlot, pinOpen: Bool = false) {
         pruneInvalidWindows(in: slot)
         guard let active = slots[slot]?.activeWindow else {
             return
@@ -343,7 +664,7 @@ final class WindowHideController {
         }
 
         cancelMouseLeaveTimer()
-        isShownWindowPinnedOpen = false
+        isShownWindowPinnedOpen = pinOpen
 
         if let frontApp = NSWorkspace.shared.frontmostApplication,
            frontApp.processIdentifier != active.item.pid,
@@ -356,45 +677,51 @@ final class WindowHideController {
         syncOverlays()
 
         let wasConcealed = isWindowConcealed(active)
-        unconcealWindow(active)
-
         let visibleCG = CoordinateConverter.appKitToCG(active.visibleFrameAppKit)
         let screenCG = CoordinateConverter.appKitToCG(active.screenFrameAppKit)
-        let currentFrame = accessibilityService.frame(of: active.item.axWindow) ?? active.originalFrame
+        let size = active.originalFrame.size
         let targetOrigin = CGPoint(
-            x: slot.revealedX(for: currentFrame.width, in: visibleCG, margin: revealMargin),
-            y: slot.targetY(for: currentFrame.height, in: visibleCG)
+            x: slot.revealedX(for: size.width, in: visibleCG, margin: CGFloat(settings.revealMargin)),
+            y: slot.targetY(for: size.height, in: visibleCG)
         )
         let edgeOrigin = CGPoint(
-            x: slot.hiddenX(for: currentFrame.width, in: screenCG),
+            x: slot.hiddenX(for: size.width, in: screenCG),
             y: targetOrigin.y
         )
-        let startOrigin = wasConcealed
-            ? edgeOrigin
-            : (accessibilityService.position(of: active.item.axWindow) ?? edgeOrigin)
 
+        let startOrigin: CGPoint
         if wasConcealed {
-            accessibilityService.setPosition(startOrigin, of: active.item.axWindow)
+            if active.lastHiddenOrigin == nil {
+                accessibilityService.setPosition(edgeOrigin, of: active.item.axWindow)
+            }
+            // Perform unhide and raise/activate back-to-back with zero intermediate AX IPC to avoid a flash.
+            unconcealWindow(active)
+            accessibilityService.raiseAndActivate(window: active.item.axWindow, pid: active.item.pid)
+            startOrigin = active.lastHiddenOrigin ?? edgeOrigin
+        } else {
+            startOrigin = accessibilityService.position(of: active.item.axWindow) ?? edgeOrigin
+            accessibilityService.raiseAndActivate(window: active.item.axWindow, pid: active.item.pid)
         }
 
-        let expectedShownFrame = CGRect(origin: targetOrigin, size: currentFrame.size)
+        let expectedShownFrame = CGRect(origin: targetOrigin, size: size)
         cachedShownWindowFrame = expectedShownFrame
         lastShownFrameFetchTime = CACurrentMediaTime()
 
-        // Raise and activate BEFORE animating so the slide-in is visible above other windows.
-        accessibilityService.raiseAndActivate(window: active.item.axWindow, pid: active.item.pid)
         animateWindow(
             id: active.id,
             window: active.item.axWindow,
             from: startOrigin,
             to: targetOrigin,
-            duration: revealDuration
+            duration: settings.animationSpeed.revealDuration,
+            curve: .springOut
         ) { [weak self] in
             guard let self, self.shownSlot == slot else { return }
             self.cachedShownWindowFrame = self.accessibilityService.frame(of: active.item.axWindow) ?? expectedShownFrame
             self.lastShownFrameFetchTime = CACurrentMediaTime()
-            let cgPoint = CoordinateConverter.appKitToCG(NSEvent.mouseLocation)
-            self.evaluateMouseLeave(at: cgPoint)
+            if !self.isShownWindowPinnedOpen {
+                let cgPoint = CoordinateConverter.appKitToCG(NSEvent.mouseLocation)
+                self.evaluateMouseLeave(at: cgPoint)
+            }
         }
     }
 
@@ -428,6 +755,7 @@ final class WindowHideController {
         animateHide(stacked: active, in: slot) { [weak self] in
             guard let self else { return }
             if self.shownSlot != slot || self.slots[slot]?.activeWindow?.id != active.id {
+                self.recordHiddenOrigin(for: active, in: slot)
                 self.concealWindow(active)
             }
             self.syncOverlays()
@@ -470,46 +798,90 @@ final class WindowHideController {
         animateHide(stacked: oldWindow, in: slot) { [weak self] in
             guard let self else { return }
             if self.shownSlot != slot || self.slots[slot]?.activeWindow?.id != oldWindow.id {
+                self.recordHiddenOrigin(for: oldWindow, in: slot)
                 self.concealWindow(oldWindow)
             }
         }
 
-        // Unconceal and slide new window smoothly in from the slot edge.
-        unconcealWindow(newWindow)
+        // Unconceal and slide new window smoothly in from the slot edge with zero IPC gap.
         let newScreenCG = CoordinateConverter.appKitToCG(newWindow.screenFrameAppKit)
         let newVisibleCG = CoordinateConverter.appKitToCG(newWindow.visibleFrameAppKit)
-        let newFrame = accessibilityService.frame(of: newWindow.item.axWindow) ?? newWindow.originalFrame
-        let targetY = slot.targetY(for: newFrame.height, in: newVisibleCG)
-        let startOrigin = CGPoint(
-            x: slot.hiddenX(for: newFrame.width, in: newScreenCG),
+        let newSize = newWindow.originalFrame.size
+        let targetY = slot.targetY(for: newSize.height, in: newVisibleCG)
+        let edgeOrigin = CGPoint(
+            x: slot.hiddenX(for: newSize.width, in: newScreenCG),
             y: targetY
         )
         let endOrigin = CGPoint(
-            x: slot.revealedX(for: newFrame.width, in: newVisibleCG, margin: revealMargin),
+            x: slot.revealedX(for: newSize.width, in: newVisibleCG, margin: CGFloat(settings.revealMargin)),
             y: targetY
         )
 
-        let expectedShownFrame = CGRect(origin: endOrigin, size: newFrame.size)
+        if newWindow.lastHiddenOrigin == nil {
+            accessibilityService.setPosition(edgeOrigin, of: newWindow.item.axWindow)
+        }
+        unconcealWindow(newWindow)
+        accessibilityService.raiseAndActivate(window: newWindow.item.axWindow, pid: newWindow.item.pid)
+        let actualStart = newWindow.lastHiddenOrigin ?? edgeOrigin
+
+        let expectedShownFrame = CGRect(origin: endOrigin, size: newSize)
         cachedShownWindowFrame = expectedShownFrame
         lastShownFrameFetchTime = CACurrentMediaTime()
 
-        accessibilityService.setPosition(startOrigin, of: newWindow.item.axWindow)
-        accessibilityService.raiseAndActivate(window: newWindow.item.axWindow, pid: newWindow.item.pid)
         animateWindow(
             id: newWindow.id,
             window: newWindow.item.axWindow,
-            from: startOrigin,
+            from: actualStart,
             to: endOrigin,
-            duration: revealDuration
+            duration: settings.animationSpeed.revealDuration,
+            curve: .springOut
         ) { [weak self] in
             guard let self, self.shownSlot == slot else { return }
             self.cachedShownWindowFrame = self.accessibilityService.frame(of: newWindow.item.axWindow) ?? expectedShownFrame
             self.lastShownFrameFetchTime = CACurrentMediaTime()
         }
 
-        statusMessage = "\(slot.displayName) 스택 \(newIndex + 1)/\(count): \(newWindow.item.appName)"
+        HapticService.tap(enabled: settings.hapticFeedbackEnabled)
+        let hudScreen = NSScreen.screens.first(where: { $0.frame == newWindow.screenFrameAppKit })
+            ?? CoordinateConverter.screen(forOuterSide: slot.side)
+            ?? NSScreen.screens.first
+        if let hudScreen {
+            stackHUD.show(
+                item: newWindow.item,
+                slot: slot,
+                activeIndex: newIndex,
+                totalCount: count,
+                on: hudScreen
+            )
+        }
+
+        showTransientStatus("\(slot.displayName) 스택 \(newIndex + 1)/\(count): \(newWindow.item.appName)")
         syncOverlays()
         return true
+    }
+
+    func selectAndRevealWindow(id: String, in slot: HideSlot) {
+        pruneInvalidWindows(in: slot)
+        guard var stack = slots[slot],
+              let targetIndex = stack.windows.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+
+        if shownSlot == slot,
+           let oldWindow = stack.activeWindow,
+           oldWindow.id != id {
+            animateHide(stacked: oldWindow, in: slot) { [weak self] in
+                guard let self else { return }
+                if self.shownSlot != slot || self.slots[slot]?.activeWindow?.id != oldWindow.id {
+                    self.recordHiddenOrigin(for: oldWindow, in: slot)
+                    self.concealWindow(oldWindow)
+                }
+            }
+        }
+
+        stack.activeIndex = targetIndex
+        slots[slot] = stack
+        revealSlot(slot)
     }
 
     func restoreWindow(id: String, in slot: HideSlot) {
@@ -559,7 +931,7 @@ final class WindowHideController {
         slots[slot] = SlotStack()
         syncOverlays()
         updateEdgeMonitorActivity()
-        statusMessage = "\(slot.displayName) 슬롯 창을 복원했습니다."
+        showTransientStatus("\(slot.displayName) 슬롯 창을 복원했습니다.")
     }
 
     func restoreAllWindows() {
@@ -591,6 +963,7 @@ final class WindowHideController {
             slots[slot] = SlotStack()
         }
         overlayManager.hideAll()
+        stackHUD.hideImmediately()
         updateEdgeMonitorActivity()
     }
 
@@ -739,11 +1112,12 @@ final class WindowHideController {
         if aliveRect.contains(cgPoint) {
             cancelMouseLeaveTimer()
         } else if mouseLeaveTimer == nil {
-            let timer = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
+            let timer = Timer(timeInterval: settings.mouseLeaveDelay, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.handleMouseLeaveTimerFired()
                 }
             }
+            timer.tolerance = 0.02
             RunLoop.main.add(timer, forMode: .common)
             mouseLeaveTimer = timer
         }
@@ -782,6 +1156,18 @@ final class WindowHideController {
     }
 
     private func configureHotkeyManager() {
+        hotkeyManager.dropShortcut = effectiveDropShortcut
+        hotkeyManager.stackModifier = effectiveStackModifier
+
+        hotkeyManager.shouldIgnoreFrontmostApp = { [weak self] in
+            guard let self else { return false }
+            if self.overlayManager.slot(atAppKitPoint: NSEvent.mouseLocation) != nil || self.shownSlot != nil {
+                return false
+            }
+            guard self.isPro else { return false }
+            return self.settings.isExcluded(bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        }
+
         hotkeyManager.onHideFocusedWindow = { [weak self] in
             self?.beginDropSessionForFocusedWindow()
         }
@@ -813,8 +1199,21 @@ final class WindowHideController {
 
     private func configureOverlayManager() {
         overlayManager.onRevealSlot = { [weak self] slot in
-            guard let self, self.isAccessibilityGranted else { return }
+            guard let self, self.isAccessibilityGranted, !self.settings.isPaused else { return }
             self.revealSlot(slot)
+        }
+        overlayManager.onSelectWindow = { [weak self] windowID, slot in
+            guard let self, self.isAccessibilityGranted else { return }
+            self.selectAndRevealWindow(id: windowID, in: slot)
+        }
+        overlayManager.onRestoreSlot = { [weak self] slot in
+            self?.restoreSlot(slot)
+        }
+        overlayManager.onRestoreAll = { [weak self] in
+            self?.restoreAllWindows()
+        }
+        overlayManager.onToggleAppSlotRule = { [weak self] window, slot in
+            self?.toggleAppSlotRule(for: window, in: slot)
         }
     }
 
@@ -823,7 +1222,14 @@ final class WindowHideController {
             overlayManager.hideAll()
             return
         }
-        overlayManager.sync(slots: slots, shownSlot: shownSlot)
+        overlayManager.sync(
+            slots: slots,
+            shownSlot: shownSlot,
+            settings: settings,
+            isPro: isPro,
+            effectiveStyle: effectiveMiniIconStyle,
+            effectiveBadgeStyle: effectiveStackBadgeStyle
+        )
     }
 
     private func configureObservers() {
@@ -846,18 +1252,40 @@ final class WindowHideController {
         ) { [weak self] notification in
             let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
             Task { @MainActor [weak self] in
-                guard let self,
-                      let activatedPID,
-                      let slot = self.shownSlot,
-                      self.isShownWindowPinnedOpen,
-                      let active = self.slots[slot]?.activeWindow else {
-                    return
-                }
+                guard let self, let activatedPID else { return }
 
                 let ownPID = ProcessInfo.processInfo.processIdentifier
-                if activatedPID != active.item.pid && activatedPID != ownPID {
+                guard activatedPID != ownPID else { return }
+
+                if let slot = self.shownSlot,
+                   let active = self.slots[slot]?.activeWindow,
+                   activatedPID != active.item.pid {
                     self.hideShownSlot(restorePreviousApp: false)
                 }
+
+                // Sync if a hidden app was brought forward via ⌥+Tab / ⌘+Tab / Dock.
+                for slot in HideSlot.allSlots where slot != self.shownSlot {
+                    guard let stack = self.slots[slot] else { continue }
+                    if let index = stack.windows.firstIndex(where: {
+                        $0.item.pid == activatedPID && !self.isWindowConcealed($0)
+                    }) {
+                        self.slots[slot]?.activeIndex = index
+                        self.revealSlot(slot, pinOpen: true)
+                        return
+                    }
+                }
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateHotkeyAndMonitorActivity()
+                self.syncOverlays()
             }
         }
 
@@ -880,7 +1308,10 @@ final class WindowHideController {
                 self?.restoreAllWindows()
                 self?.dropOverlayManager.hide()
                 self?.overlayManager.hideAll()
+                self?.stackHUD.hideImmediately()
                 self?.cancelMouseLeaveTimer()
+                self?.statusMessageTask?.cancel()
+                self?.statusMessageTask = nil
                 self?.edgeMonitor.stop()
                 self?.hotkeyManager.stop()
                 self?.stopTrustPolling()
@@ -895,6 +1326,16 @@ final class WindowHideController {
             return true
         }
         return accessibilityService.isMinimized(window: stacked.item.axWindow)
+    }
+
+    private func recordHiddenOrigin(for stacked: StackedWindow, in slot: HideSlot) {
+        guard let origin = accessibilityService.position(of: stacked.item.axWindow),
+              var stack = slots[slot],
+              let index = stack.windows.firstIndex(where: { $0.id == stacked.id }) else {
+            return
+        }
+        stack.windows[index].lastHiddenOrigin = origin
+        slots[slot] = stack
     }
 
     private func concealWindow(_ stacked: StackedWindow) {
@@ -916,8 +1357,8 @@ final class WindowHideController {
         for slot in HideSlot.allSlots {
             guard let stack = slots[slot] else { continue }
             for stacked in stack.windows {
-                if accessibilityService.isValid(window: stacked.item.axWindow, pid: stacked.item.pid),
-                   accessibilityService.isSameWindow(stacked.item.axWindow, element) {
+                if accessibilityService.isSameWindow(stacked.item.axWindow, element),
+                   accessibilityService.isValid(window: stacked.item.axWindow, pid: stacked.item.pid) {
                     return (slot, stacked)
                 }
             }
@@ -1006,7 +1447,20 @@ final class WindowHideController {
         if didRemove {
             syncOverlays()
             updateEdgeMonitorActivity()
-            statusMessage = "종료된 앱의 창을 스택에서 제거했습니다."
+            showTransientStatus("종료된 앱의 창을 스택에서 제거했습니다.")
+        }
+    }
+
+    private func showTransientStatus(_ message: String, duration: TimeInterval = 3.5) {
+        statusMessageTask?.cancel()
+        statusMessage = message
+        let delayMs = max(Int((duration * 1000).rounded()), 500)
+        statusMessageTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self, !Task.isCancelled else { return }
+            if self.statusMessage == message {
+                self.statusMessage = nil
+            }
         }
     }
 
@@ -1040,12 +1494,14 @@ final class WindowHideController {
             window: stacked.item.axWindow,
             from: startOrigin,
             to: endOrigin,
-            duration: hideDuration,
+            duration: settings.animationSpeed.hideDuration,
+            curve: .easeIn,
+            stopOnClamp: true,
             completion: completion
         )
     }
 
-    // MARK: - 120Hz Multi-Window Animation Engine
+    // MARK: - Multi-Window Animation Engine
 
     private func animateWindow(
         id: String,
@@ -1053,6 +1509,8 @@ final class WindowHideController {
         from start: CGPoint,
         to end: CGPoint,
         duration: TimeInterval,
+        curve: WindowTweenCurve = .springOut,
+        stopOnClamp: Bool = false,
         completion: (() -> Void)? = nil
     ) {
         activeAnimations[id] = WindowAnimation(
@@ -1061,6 +1519,10 @@ final class WindowHideController {
             end: end,
             startTime: CACurrentMediaTime(),
             duration: duration,
+            curve: curve,
+            stopOnClamp: stopOnClamp,
+            lastClampedX: nil,
+            frameCount: 0,
             completion: completion
         )
         ensureAnimationTimerRunning()
@@ -1085,12 +1547,15 @@ final class WindowHideController {
 
         let now = CACurrentMediaTime()
         var completed: [(String, (() -> Void)?)] = []
+        var clampedUpdates: [String: CGFloat?] = [:]
+        var frameCountUpdates: [String: Int] = [:]
 
         for (id, anim) in activeAnimations {
             let elapsed = now - anim.startTime
             let progress = min(max(elapsed / anim.duration, 0.0), 1.0)
-            // Quartic ease-out for silky smooth deceleration
-            let eased = 1.0 - pow(1.0 - progress, 4.0)
+            let eased = WindowTween.evaluate(anim.curve, progress: progress)
+            let nextFrameCount = anim.frameCount + 1
+            frameCountUpdates[id] = nextFrameCount
 
             let point = CGPoint(
                 x: anim.start.x + (anim.end.x - anim.start.x) * eased,
@@ -1098,9 +1563,31 @@ final class WindowHideController {
             )
             accessibilityService.setPosition(point, of: anim.window)
 
-            if progress >= 1.0 {
+            var didClampFinish = false
+            if anim.stopOnClamp && progress >= 0.25 && nextFrameCount % 3 == 0 {
+                if let actualX = accessibilityService.position(of: anim.window)?.x,
+                   abs(actualX - point.x) > 8.0 {
+                    if let prevX = anim.lastClampedX, abs(actualX - prevX) < 1.0 {
+                        didClampFinish = true
+                    } else {
+                        clampedUpdates[id] = actualX
+                    }
+                } else {
+                    clampedUpdates[id] = .some(nil)
+                }
+            }
+
+            if progress >= 1.0 || didClampFinish {
                 completed.append((id, anim.completion))
             }
+        }
+
+        for (id, nextFrameCount) in frameCountUpdates {
+            activeAnimations[id]?.frameCount = nextFrameCount
+        }
+
+        for (id, clampedX) in clampedUpdates {
+            activeAnimations[id]?.lastClampedX = clampedX
         }
 
         for (id, completion) in completed {
@@ -1134,7 +1621,7 @@ final class WindowHideController {
 
     private func startTrustPolling() {
         guard trustPollTimer == nil else { return }
-        trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.accessibilityService.isTrusted(prompt: false) {
@@ -1142,6 +1629,8 @@ final class WindowHideController {
                 }
             }
         }
+        timer.tolerance = 0.3
+        trustPollTimer = timer
     }
 
     private func stopTrustPolling() {

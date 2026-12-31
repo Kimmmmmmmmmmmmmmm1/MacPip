@@ -3,14 +3,23 @@ import CoreGraphics
 
 @MainActor
 final class EdgeMonitor {
+    private struct CachedScreen {
+        let frame: NSRect
+        let frameCG: CGRect
+        let allowedSides: Set<SideEdge>
+    }
+
     private let edgeThreshold: CGFloat = 2.0
-    private let dwellDuration: TimeInterval = 0.15
+    var dwellDuration: TimeInterval = 0.15
     private let minMoveInterval: CFTimeInterval = 1.0 / 60.0
 
     private var mouseMoveMonitor: Any?
     private var leftClickMonitor: Any?
     private var leftDragMonitor: Any?
     private var leftUpMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var cachedScreens: [CachedScreen] = []
+    private var cachedPrimaryScreenHeight: CGFloat = 0
     private var dwellTimer: Timer?
     private var pendingSlot: HideSlot?
     private var hasTriggeredSlot: HideSlot?
@@ -41,40 +50,83 @@ final class EdgeMonitor {
 
     func start() {
         stop()
+        refreshScreenCache()
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.refreshScreenCache()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.refreshScreenCache()
+                }
+            }
+        }
 
         mouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleMouseMoved()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleMouseMoved()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleMouseMoved()
+                }
             }
         }
 
         leftClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
             let appKitPoint = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleLeftMouseDown(at: appKitPoint)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleLeftMouseDown(at: appKitPoint)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleLeftMouseDown(at: appKitPoint)
+                }
             }
         }
 
         leftDragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] _ in
             let appKitPoint = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let now = CACurrentMediaTime()
-                guard now - self.lastMouseDragDispatchTime >= self.minMoveInterval else { return }
-                self.lastMouseDragDispatchTime = now
-                self.onMouseDragged?(CoordinateConverter.appKitToCG(appKitPoint))
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleMouseDragged(at: appKitPoint)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleMouseDragged(at: appKitPoint)
+                }
             }
         }
 
         leftUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
             let appKitPoint = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.onLeftMouseUp?(CoordinateConverter.appKitToCG(appKitPoint))
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.onLeftMouseUp?(self.appKitToCG(appKitPoint))
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.onLeftMouseUp?(self.appKitToCG(appKitPoint))
+                }
             }
         }
     }
 
     func stop() {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         if let mouseMoveMonitor {
             NSEvent.removeMonitor(mouseMoveMonitor)
             self.mouseMoveMonitor = nil
@@ -95,8 +147,34 @@ final class EdgeMonitor {
         hasTriggeredSlot = nil
     }
 
+    private func refreshScreenCache() {
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first?.frame.height ?? 0
+        cachedPrimaryScreenHeight = primaryHeight
+        let allFrames = screens.map(\.frame)
+        cachedScreens = screens.map { screen in
+            let rect = screen.frame
+            let frameCG = CGRect(
+                x: rect.origin.x,
+                y: primaryHeight - (rect.origin.y + rect.size.height),
+                width: rect.size.width,
+                height: rect.size.height
+            )
+            return CachedScreen(
+                frame: rect,
+                frameCG: frameCG,
+                allowedSides: CoordinateConverter.allowedSides(for: rect, in: allFrames)
+            )
+        }
+    }
+
+    private func appKitToCG(_ point: NSPoint) -> CGPoint {
+        CGPoint(x: point.x, y: cachedPrimaryScreenHeight - point.y)
+    }
+
     private func slot(at location: NSPoint) -> HideSlot? {
-        guard let screen = CoordinateConverter.screen(containingAppKitPoint: location) else {
+        guard let screen = cachedScreens.first(where: { $0.frame.contains(location) })
+            ?? cachedScreens.first else {
             return nil
         }
         let frame = screen.frame
@@ -104,33 +182,36 @@ final class EdgeMonitor {
             return nil
         }
 
-        let allowedSides = CoordinateConverter.allowedSides(for: screen)
         let side: SideEdge
-        if allowedSides.contains(.left) && location.x <= frame.minX + edgeThreshold {
+        if screen.allowedSides.contains(.left) && location.x <= frame.minX + edgeThreshold {
             side = .left
-        } else if allowedSides.contains(.right) && location.x >= frame.maxX - edgeThreshold {
+        } else if screen.allowedSides.contains(.right) && location.x >= frame.maxX - edgeThreshold {
             side = .right
         } else {
             return nil
         }
 
-        let screenCG = CoordinateConverter.appKitToCG(frame)
-        let cgY = CoordinateConverter.appKitToCG(location).y
-        let band = HideSlot.band(forCGY: cgY, in: screenCG)
+        let cgY = appKitToCG(location).y
+        let band = HideSlot.band(forCGY: cgY, in: screen.frameCG)
         return HideSlot(side: side, band: band)
+    }
+
+    private func handleMouseDragged(at appKitPoint: NSPoint) {
+        let now = CACurrentMediaTime()
+        guard now - lastMouseDragDispatchTime >= minMoveInterval else { return }
+        lastMouseDragDispatchTime = now
+        onMouseDragged?(appKitToCG(appKitPoint))
     }
 
     private func handleMouseMoved() {
         let now = CACurrentMediaTime()
-        let shouldDispatchMove = (now - lastMouseMoveDispatchTime) >= minMoveInterval
-        if shouldDispatchMove {
-            lastMouseMoveDispatchTime = now
+        guard (now - lastMouseMoveDispatchTime) >= minMoveInterval else {
+            return
         }
+        lastMouseMoveDispatchTime = now
 
         let location = NSEvent.mouseLocation
-        if shouldDispatchMove {
-            onMouseMoved?(CoordinateConverter.appKitToCG(location))
-        }
+        onMouseMoved?(appKitToCG(location))
 
         guard let currentSlot = slot(at: location),
               shouldTriggerForSlot?(currentSlot) == true else {
@@ -156,6 +237,7 @@ final class EdgeMonitor {
                 self?.handleDwellTimerFired(expectedSlot: currentSlot)
             }
         }
+        timer.tolerance = 0.02
         RunLoop.main.add(timer, forMode: .common)
         dwellTimer = timer
     }
@@ -176,7 +258,7 @@ final class EdgeMonitor {
     }
 
     private func handleLeftMouseDown(at appKitPoint: NSPoint) {
-        let cgPoint = CoordinateConverter.appKitToCG(appKitPoint)
+        let cgPoint = appKitToCG(appKitPoint)
         onOutsideClick?(cgPoint)
     }
 

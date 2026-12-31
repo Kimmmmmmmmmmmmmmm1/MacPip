@@ -7,14 +7,21 @@ final class DropZoneOverlayManager {
 
     private struct ScreenOverlay {
         let screen: NSScreen
+        let screenCG: CGRect
         let allowedSides: Set<SideEdge>
         let panel: NSPanel
     }
 
     private var overlays: [ScreenOverlay] = []
+    private var panelPool: [NSPanel] = []
     private let state = DropZoneOverlayState()
 
-    func show(slots: [HideSlot: SlotStack], draggingAppName: String, activeScreen: NSScreen?) {
+    func show(
+        slots: [HideSlot: SlotStack],
+        draggingAppName: String,
+        draggingAppIcon: NSImage? = nil,
+        activeScreen: NSScreen?
+    ) {
         hide()
 
         var counts: [HideSlot: Int] = [:]
@@ -28,7 +35,9 @@ final class DropZoneOverlayManager {
         state.slotCounts = counts
         state.slotIcons = icons
         state.windowAppName = draggingAppName
+        state.windowAppIcon = draggingAppIcon
         state.hoveredSlot = nil
+        state.isVisible = false
 
         let screens = NSScreen.screens
         let eligible: [(screen: NSScreen, allowedSides: Set<SideEdge>)] = screens.compactMap { screen in
@@ -44,24 +53,35 @@ final class DropZoneOverlayManager {
                 ? (entry.screen.frame == activeScreen?.frame)
                 : (index == 0)
 
-            let panel = makePanel()
-            panel.contentView = NSHostingView(
-                rootView: DropZoneOverlayView(
-                    state: state,
-                    allowedSides: entry.allowedSides,
-                    showHint: showHint
-                )
+            let panel = panelPool.popLast() ?? makePanel()
+            let rootView = DropZoneOverlayView(
+                state: state,
+                allowedSides: entry.allowedSides,
+                showHint: showHint
             )
-            panel.setFrame(entry.screen.frame, display: true)
+            if let hostingView = panel.contentView as? NSHostingView<DropZoneOverlayView> {
+                hostingView.rootView = rootView
+            } else {
+                panel.contentView = NSHostingView(rootView: rootView)
+            }
+            if panel.frame != entry.screen.frame {
+                panel.setFrame(entry.screen.frame, display: true)
+            }
             panel.orderFrontRegardless()
 
             overlays.append(
                 ScreenOverlay(
                     screen: entry.screen,
+                    screenCG: CoordinateConverter.appKitToCG(entry.screen.frame),
                     allowedSides: entry.allowedSides,
                     panel: panel
                 )
             )
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.overlays.isEmpty else { return }
+            self.state.isVisible = true
         }
     }
 
@@ -70,7 +90,7 @@ final class DropZoneOverlayManager {
         var matched: (slot: HideSlot, screen: NSScreen)?
 
         for overlay in overlays {
-            let screenCG = CoordinateConverter.appKitToCG(overlay.screen.frame)
+            let screenCG = overlay.screenCG
             guard cgPoint.y >= screenCG.minY && cgPoint.y <= screenCG.maxY else {
                 continue
             }
@@ -97,9 +117,11 @@ final class DropZoneOverlayManager {
     }
 
     func hide() {
+        state.isVisible = false
         state.hoveredSlot = nil
         for overlay in overlays {
             overlay.panel.orderOut(nil)
+            panelPool.append(overlay.panel)
         }
         overlays.removeAll()
     }

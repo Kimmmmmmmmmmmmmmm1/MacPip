@@ -1,12 +1,12 @@
 import CoreGraphics
 import Foundation
 
-enum SideEdge: String, CaseIterable, Hashable, Sendable {
+enum SideEdge: String, CaseIterable, Hashable, Codable, Sendable {
     case left
     case right
 }
 
-enum VerticalBand: Int, CaseIterable, Hashable, Sendable {
+enum VerticalBand: Int, CaseIterable, Hashable, Codable, Sendable {
     case top = 0
     case middle = 1
     case bottom = 2
@@ -17,7 +17,7 @@ enum StackDirection: Sendable {
     case next
 }
 
-struct HideSlot: Hashable, Identifiable, Sendable {
+struct HideSlot: Hashable, Identifiable, Codable, Sendable {
     let side: SideEdge
     let band: VerticalBand
 

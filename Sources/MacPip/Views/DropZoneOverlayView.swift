@@ -9,6 +9,8 @@ final class DropZoneOverlayState {
     var slotCounts: [HideSlot: Int] = [:]
     var slotIcons: [HideSlot: NSImage?] = [:]
     var windowAppName: String = ""
+    var windowAppIcon: NSImage? = nil
+    var isVisible: Bool = false
 }
 
 struct DropZoneOverlayView: View {
@@ -37,6 +39,9 @@ struct DropZoneOverlayView: View {
                 }
             }
         }
+        .opacity(state.isVisible ? 1.0 : 0.0)
+        .scaleEffect(state.isVisible ? 1.0 : 0.97)
+        .animation(.spring(response: 0.18, dampingFraction: 0.85), value: state.isVisible)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
     }
@@ -91,12 +96,14 @@ struct DropZoneOverlayView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            isHovered
-                ? Color.accentColor.opacity(0.28)
-                : Color(nsColor: .windowBackgroundColor).opacity(0.72),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(isHovered ? Color.accentColor.opacity(0.24) : Color.clear)
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
@@ -107,12 +114,19 @@ struct DropZoneOverlayView: View {
                     )
                 )
         )
+        .shadow(color: Color.black.opacity(isHovered ? 0.18 : 0.10), radius: isHovered ? 14 : 8, y: 4)
         .scaleEffect(isHovered ? 1.02 : 1.0)
         .animation(.spring(response: 0.2, dampingFraction: 0.8), value: isHovered)
     }
 
     private var hintPill: some View {
         HStack(spacing: 8) {
+            if let appIcon = state.windowAppIcon {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 16, height: 16)
+            }
             if !state.windowAppName.isEmpty {
                 Text(state.windowAppName)
                     .font(.caption.weight(.semibold))
